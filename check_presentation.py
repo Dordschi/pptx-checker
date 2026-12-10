@@ -1329,8 +1329,22 @@ def format_batch_report(folder: Path) -> Tuple[str, int]:
 
 # ------------------------------------------------------------------ самопроверка (--test)
 
+def _find_test_files_dir() -> Path:
+    """Находит папку test_files и при обычном запуске .py, и внутри сборки PyInstaller."""
+    candidates = [
+        Path.cwd() / "test_files",
+        Path(sys.executable).resolve().parent / "test_files",
+        BASE / "test_files",
+    ]
+    for c in candidates:
+        if (c / "expected_defects.json").exists():
+            return c
+    return BASE / "test_files"
+
+
 def run_test() -> int:
-    expected_path = TEST_FILES / "expected_defects.json"
+    test_dir = _find_test_files_dir()
+    expected_path = test_dir / "expected_defects.json"
     if not expected_path.exists():
         print("Не найден test_files/expected_defects.json. "
               "Сначала запустите: python3 generate_test_files.py")
@@ -1339,7 +1353,7 @@ def run_test() -> int:
 
     all_ok = True
     for fname, expected_list in expected.items():
-        path = TEST_FILES / fname
+        path = test_dir / fname
         print(f"\n=== {fname} ===")
         found = check_presentation(path)
 
