@@ -72,7 +72,9 @@ py -3 app_ui.py
 | Система | Файл | Как запускать |
 |---------|------|---------------|
 | Windows 10/11 | `pptx-checker-windows.exe` | Двойной клик — сразу открывается окно (без консоли) |
-| Linux | `pptx-checker-linux` | `chmod +x pptx-checker-linux && ./pptx-checker-linux` |
+| Linux (MosTech / ROSA, Альт, Astra, Ubuntu) | `pptx-checker-linux` | `chmod +x pptx-checker-linux && ./pptx-checker-linux` |
+
+> **Совместимость со школьными ОС Linux:** бинарник `pptx-checker-linux` собирается в контейнере с базовой библиотекой **`glibc 2.28`** (`AlmaLinux 8 / manylinux_2_28`), поэтому работает без ошибки `GLIBC_2.38 not found` на школьных системах **ОС «МосТех» (ROSA)**, **Альт Образование**, **Astra Linux 1.7+** и **РЕД ОС**. Поддерживается и консольный режим без графической оболочки: `./pptx-checker-linux --cli урок.pptx`.
 
 Можно передать путь к презентации аргументом (`pptx-checker-windows.exe урок.pptx`) — окно откроется и сразу покажет отчёт.
 

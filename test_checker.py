@@ -309,14 +309,54 @@ class TestPptxChecker(unittest.TestCase):
         with self.assertRaises(PresentationOpenError):
             inspect_presentation(garbage)
 
-        # Реальная презентация с битым CRC у image1.png
+        # Реальная презентация с битым CRC у image1.png:
+        # 1) определяется как исправимая ошибка контрольной суммы (с указанием AlterOffice / PowerPoint)
+        # 2) лечится функцией fix_presentation() до 0 ошибок и чистого ZIP CRC-32!
         urok1 = TEST_FILES / "урок-1-повторение-нумерация-4-класс.pptx"
         if urok1.exists():
             res = inspect_presentation(urok1)
             self.assertEqual(res.slide_count, 5)
-            self.assertTrue(
-                any(i.defect == "corrupted_media" and i.slide == 1 for i in res.issues)
-            )
+            self.assertEqual(res.fixable_count, 1)
+            media_issues = [i for i in res.issues if i.defect == "corrupted_media" and i.slide == 1]
+            self.assertEqual(len(media_issues), 1)
+            self.assertIn("AlterOffice", media_issues[0].message)
+
+            repaired_path = self.tmp / "urok1_repaired.pptx"
+            fixed, _ = fix_presentation(urok1, repaired_path)
+            self.assertEqual(len(fixed), 1)
+            self.assertEqual(check_presentation(repaired_path), [])
+            with zipfile.ZipFile(repaired_path, "r") as zf:
+                self.assertIsNone(zf.testzip())
+
+    def test_cloud_font_and_svg_blip_from_microsoft_templates(self) -> None:
+        """Шаблоны powerpoint.cloud.microsoft: Aptos даёт подсказку про облачный шрифт, а SVG не считается мылом."""
+        prs = self._new_prs()
+        s = prs.slides.add_slide(prs.slide_layouts[6])
+
+        tb = s.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+        tb.text_frame.text = "Шаблон из PowerPoint Online"
+        r = tb.text_frame.paragraphs[0].runs[0]
+        r.font.name = "Aptos Display"
+        r.font.size = Pt(28)
+
+        # Маленькое превью 32x32 на 5x5 дюймов, но с векторным расширением asvg:svgBlip
+        tiny_preview = _make_png(self.tmp / "svg_preview.png", (32, 32), (20, 120, 80, 255))
+        pic = s.shapes.add_picture(str(tiny_preview), Inches(1), Inches(2.5), Inches(5), Inches(4.5))
+        blip = pic._element.find(".//" + qn("a:blip"))
+        ext_lst = blip.makeelement(qn("a:extLst"), {})
+        svg_blip = blip.makeelement(
+            "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}svgBlip",
+            {"{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed": "rId99"},
+        )
+        ext_lst.append(svg_blip)
+        blip.append(ext_lst)
+
+        p = self.tmp / "cloud_template.pptx"
+        prs.save(p)
+        issues = check_presentation(p)
+        self.assertEqual([(i.slide, i.defect) for i in issues], [(1, "nonstandard_font")])
+        self.assertIn("Microsoft 365", issues[0].message)
+        self.assertIn("AlterOffice", issues[0].message)
 
     def test_real_presentations_have_no_legacy_false_positives(self) -> None:
         """На реальных учительских презентациях больше нет фейковых +mn-lt, -0.00\" и фоновых перекрытий."""
