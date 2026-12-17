@@ -59,3 +59,27 @@ jobs:
           grep -q "ИТОГО" out.txt
           echo "OK: отчёт построен, код выхода $code"
           rm -f out.txt
+
+  linux-compat-binary:
+    name: Сборка Linux под старые GLIBC (MosTech / ROSA / Альт / Astra)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачать репозиторий
+        uses: actions/checkout@v4
+
+      - name: Собрать и проверить бинарник на AlmaLinux 8 (glibc 2.28)
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work almalinux:8 bash -euxc '
+            dnf install -y python3.11 python3.11-libs python3.11-pip python3.11-tkinter binutils
+            python3.11 -m pip install --upgrade pip
+            python3.11 -m pip install -r requirements.txt pyinstaller
+            python3.11 -m PyInstaller --onefile --windowed \
+              --hidden-import app_ui --hidden-import tkinter \
+              --name pptx-checker launcher.py
+            if objdump -T dist/pptx-checker /usr/lib64/libpython3.11.so* | grep -E "GLIBC_2\.(29|3[0-9])"; then
+              echo "ОШИБКА: обнаружена зависимость от слишком новой GLIBC!"
+              exit 1
+            fi
+            ./dist/pptx-checker --test
+            rm -rf build dist pptx-checker.spec
+          '

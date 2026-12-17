@@ -29,14 +29,15 @@ import json
 import math
 import sys
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from lxml import etree
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageFile
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.exc import PackageNotFoundError
@@ -110,6 +111,17 @@ STANDARD_FONTS = {
     "dejavu sans", "dejavu serif", "dejavu sans mono",
 }
 
+# Облачные шрифты Microsoft 365 / PowerPoint Online (powerpoint.cloud.microsoft):
+# скачиваются на лету только в лицензионном M365 с интернетом, а в AlterOffice,
+# LibreOffice и офлайн-версиях Office отсутствуют и подменяются.
+CLOUD_FONTS = {
+    "aptos", "aptos display", "aptos narrow", "aptos mono", "aptos serif",
+    "segoe ui variable", "segoe ui variable display", "segoe ui variable text",
+    "bierstadt", "grandview", "seaford", "skeena", "tenorite",
+}
+
+SVG_BLIP_TAG = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}svgBlip"
+
 # Типы заполнителей (колонтитулы, дата, номер слайда), где мелкий кегль — это норма
 FOOTER_PLACEHOLDERS = {
     PP_PLACEHOLDER.FOOTER,
@@ -133,6 +145,12 @@ class Issue:
     defect: str                  # идентификатор проверки (см. IMPLEMENTED)
     message: str                 # понятное учителю описание проблемы
     severity: str = "warning"    # "error" (критично) | "warning" (внимание)
+    fixable: Optional[bool] = None
+
+    def is_fixable(self) -> bool:
+        if self.fixable is not None:
+            return self.fixable
+        return self.defect in FIXABLE_DEFECTS
 
 
 @dataclass
@@ -153,7 +171,7 @@ class InspectionResult:
 
     @property
     def fixable_count(self) -> int:
-        return sum(1 for i in self.issues if i.defect in FIXABLE_DEFECTS)
+        return sum(1 for i in self.issues if i.is_fixable())
 
 
 @dataclass
@@ -378,15 +396,81 @@ def _has_visible_box_styling(shape) -> bool:
     return False
 
 
+def _has_svg_blip(shape) -> bool:
+    """Проверяет, является ли картинка векторным SVG-значком (PowerPoint Online / Office 365)."""
+    try:
+        return shape._element.find(".//" + SVG_BLIP_TAG) is not None
+    except Exception:
+        return False
+
+
+def _extract_raw_zip_entry(zip_path: Path, info: zipfile.ZipInfo) -> Optional[bytes]:
+    """Читает сырые байты файла из ZIP в обход проверки контрольной суммы CRC-32."""
+    try:
+        with zip_path.open("rb") as rawf:
+            rawf.seek(info.header_offset)
+            lhdr = rawf.read(30)
+            if len(lhdr) < 30 or lhdr[:4] != b"PK\x03\x04":
+                return None
+            fname_len = int.from_bytes(lhdr[26:28], "little")
+            extra_len = int.from_bytes(lhdr[28:30], "little")
+            rawf.seek(info.header_offset + 30 + fname_len + extra_len)
+            comp_data = rawf.read(info.compress_size)
+        if info.compress_type == zipfile.ZIP_STORED:
+            return comp_data
+        if info.compress_type == zipfile.ZIP_DEFLATED:
+            dobj = zlib.decompressobj(-15)
+            return dobj.decompress(comp_data)
+    except Exception:
+        return None
+    return None
+
+
+def _try_recover_image_bytes(raw_data: Optional[bytes], filename: str) -> Optional[bytes]:
+    """
+    Пытается восстановить частично повреждённую картинку (например, с битым CRC-32 в хвосте,
+    которая открывается в AlterOffice/LibreOffice, но блокируется в MS PowerPoint)
+    и пересохранить её с чистой структурой.
+    """
+    if not raw_data:
+        return None
+    prev = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        with PILImage.open(BytesIO(raw_data)) as im:
+            im.load()
+            if im.size[0] <= 0 or im.size[1] <= 0:
+                return None
+            ext = Path(filename).suffix.lower()
+            fmt_map = {
+                ".png": "PNG",
+                ".jpg": "JPEG",
+                ".jpeg": "JPEG",
+                ".gif": "GIF",
+                ".bmp": "BMP",
+            }
+            fmt = fmt_map.get(ext, im.format or "PNG")
+            out = BytesIO()
+            save_im = im
+            if fmt == "JPEG" and im.mode not in ("RGB", "L"):
+                save_im = im.convert("RGB")
+            save_im.save(out, format=fmt)
+            return out.getvalue()
+    except Exception:
+        return None
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = prev
+
+
 # ------------------------------------------------------------------ безопасное открытие .pptx
 
-def _open_presentation_safely(path: Path) -> Tuple[Presentation, List[str]]:
+def _open_presentation_safely(path: Path) -> Tuple[Presentation, Dict[str, Optional[bytes]]]:
     """
     Открывает .pptx и аккуратно обрабатывает:
       - старый бинарный формат .ppt (OLE2 PowerPoint 97–2003);
       - полностью битые архивы / чужие файлы;
-      - частично битые архивы, где повреждён только медиафайл в ppt/media/*
-        (позволяет проверить все слайды и точно указать битую картинку).
+      - частично битые архивы, где повреждён медиафайл в ppt/media/*
+        (возвращает словарь {"/ppt/media/...": recovered_bytes_or_None}).
     """
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Файл не найден: {path}")
@@ -402,8 +486,8 @@ def _open_presentation_safely(path: Path) -> Tuple[Presentation, List[str]]:
     ):
         raise PresentationOpenError(
             "Это старый формат PowerPoint 97–2003 (.ppt). "
-            "Откройте файл в PowerPoint и пересохраните его: "
-            "«Файл → Сохранить как → Презентация PowerPoint (*.pptx)»."
+            "Откройте файл в PowerPoint или AlterOffice и пересохраните его "
+            "в современный формат «Презентация PowerPoint (*.pptx)»."
         )
 
     if not zipfile.is_zipfile(path):
@@ -412,35 +496,39 @@ def _open_presentation_safely(path: Path) -> Tuple[Presentation, List[str]]:
             "(архив OpenXML не распознан)."
         )
 
-    corrupted_media: List[str] = []
+    corrupted_media: Dict[str, Optional[bytes]] = {}
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
-            bad_entries: List[str] = []
+            bad_infos: List[zipfile.ZipInfo] = []
             for info in infos:
                 try:
                     zf.read(info.filename)
                 except Exception:
-                    bad_entries.append(info.filename)
+                    bad_infos.append(info)
 
-            if bad_entries:
-                # Если повреждён XML слайда или структуры — файл не восстановить
+            if bad_infos:
                 non_media = [
-                    name for name in bad_entries
-                    if not name.startswith("ppt/media/")
+                    i.filename for i in bad_infos
+                    if not i.filename.startswith("ppt/media/")
                 ]
                 if non_media:
                     raise PresentationOpenError(
                         f"Архив .pptx повреждён (битый внутренний файл «{non_media[0]}»). "
                         "Скачайте или сохраните презентацию заново."
                     )
-                # Повреждены только медиафайлы — собираем копию в памяти для анализа слайдов
-                corrupted_media = bad_entries
+                bad_names = {i.filename for i in bad_infos}
+                for info in bad_infos:
+                    raw = _extract_raw_zip_entry(path, info)
+                    recovered = _try_recover_image_bytes(raw, info.filename)
+                    corrupted_media["/" + info.filename.lstrip("/")] = recovered
+
                 mem_zip = BytesIO()
                 with zipfile.ZipFile(mem_zip, "w") as zout:
                     for info in infos:
-                        if info.filename in bad_entries:
-                            zout.writestr(info.filename, b"")
+                        if info.filename in bad_names:
+                            rec = corrupted_media.get("/" + info.filename.lstrip("/"))
+                            zout.writestr(info.filename, rec if rec is not None else b"")
                         else:
                             zout.writestr(info, zf.read(info.filename))
                 mem_zip.seek(0)
@@ -453,7 +541,7 @@ def _open_presentation_safely(path: Path) -> Tuple[Presentation, List[str]]:
         ) from exc
 
     try:
-        return Presentation(path), []
+        return Presentation(path), {}
     except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, etree.XMLSyntaxError) as exc:
         raise PresentationOpenError(
             "Структура файла .pptx повреждена или это не презентация PowerPoint."
@@ -462,30 +550,64 @@ def _open_presentation_safely(path: Path) -> Tuple[Presentation, List[str]]:
 
 # ------------------------------------------------------------------ проверки слайда
 
-def check_corrupted_media(slide, slide_no: int, corrupted_media: Sequence[str],
+def _find_shapes_using_rids(nodes: Sequence[ShapeNode], rids: set) -> List[str]:
+    """Находит человекочитаемые названия фигур слайда, ссылающихся на указанные rId."""
+    embed_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+    labels: List[str] = []
+    for node in nodes:
+        try:
+            for blip in node.shape._element.findall(".//" + qn("a:blip")):
+                if blip.get(embed_attr) in rids:
+                    lbl = f"{_shape_label(node.shape)} ({_cm(node.width)}×{_cm(node.height)})"
+                    if lbl not in labels:
+                        labels.append(lbl)
+        except Exception:
+            continue
+    return labels
+
+
+def check_corrupted_media(slide, nodes: Sequence[ShapeNode], slide_no: int,
+                          corrupted_media: Dict[str, Optional[bytes]],
                           reported_global: set, issues: List[Issue]) -> None:
     """1. Проверяет, ссылается ли слайд на повреждённый медиафайл внутри архива."""
     if not corrupted_media:
         return
-    corrupted_norm = {"/" + m.lstrip("/") for m in corrupted_media}
-    seen_on_slide = set()
-    for rel in slide.part.rels.values():
+    part_to_rids: Dict[str, set] = {}
+    for rid, rel in slide.part.rels.items():
         if getattr(rel, "is_external", False):
             continue
         try:
             partname = str(rel.target_part.partname)
         except Exception:
             continue
-        if partname in corrupted_norm and partname not in seen_on_slide:
-            seen_on_slide.add(partname)
-            reported_global.add(partname)
-            short_name = Path(partname).name
+        if partname in corrupted_media:
+            part_to_rids.setdefault(partname, set()).add(rid)
+
+    for partname, rids in sorted(part_to_rids.items()):
+        reported_global.add(partname)
+        short_name = Path(partname).name
+        recovered = corrupted_media[partname]
+        used_by = _find_shapes_using_rids(nodes, rids)
+        where = f" в объекте {', '.join(used_by)}" if used_by else ""
+
+        if recovered is not None:
             issues.append(Issue(
                 slide_no,
                 "corrupted_media",
-                f"Встроенный файл «{short_name}» повреждён в архиве — "
-                f"на уроке вместо картинки будет пустая рамка",
+                f"Ошибка контрольной суммы архива у файла «{short_name}»{where} — "
+                f"в AlterOffice/LibreOffice дефект может быть незаметен на глаз, но "
+                f"Microsoft PowerPoint при открытии выдаст окно ошибки (лечится кнопкой «Автоисправление»)",
                 severity="error",
+                fixable=True,
+            ))
+        else:
+            issues.append(Issue(
+                slide_no,
+                "corrupted_media",
+                f"Встроенный медиафайл «{short_name}»{where} полностью повреждён "
+                f"в архиве и не отобразится на слайде",
+                severity="error",
+                fixable=False,
             ))
 
 
@@ -691,6 +813,9 @@ def check_low_resolution(nodes: Sequence[ShapeNode], slide_no: int,
     for node in nodes:
         if node.width <= 0 or node.height <= 0:
             continue
+        # Векторные SVG-иконки из шаблонов PowerPoint Online / Office 365 не теряют чёткость
+        if _has_svg_blip(node.shape):
+            continue
         blob = _get_picture_blob(node.shape)
         if not blob:
             continue
@@ -849,11 +974,20 @@ def check_fonts_and_sizes(slide, nodes: Sequence[ShapeNode], slide_no: int,
     for font_name in sorted(bad_fonts_map):
         targets = bad_fonts_map[font_name]
         where = targets[0] if len(targets) == 1 else f"{targets[0]} и ещё {len(targets) - 1} объ."
+        if font_name.strip().lower() in CLOUD_FONTS:
+            detail = (
+                f"Облачный шрифт Microsoft 365 «{font_name}» ({where}) не встроен в файл — "
+                f"в AlterOffice, LibreOffice и офлайн-классе заменится другим шрифтом"
+            )
+        else:
+            detail = (
+                f"Шрифт «{font_name}» ({where}) не входит в стандартный набор Windows/Office "
+                f"и не внедрён в файл — на школьном ПК может слететь вёрстка"
+            )
         issues.append(Issue(
             slide_no,
             "nonstandard_font",
-            f"Шрифт «{font_name}» ({where}) не входит в стандартный набор Windows/Office "
-            f"и не внедрён в файл — на школьном ПК может слететь вёрстка",
+            detail,
             severity="warning",
         ))
 
@@ -977,21 +1111,28 @@ def _fix_shapes_recursive(shapes, slide_no: int, fixed: List[Issue],
 def fix_presentation(src_path, dst_path=None) -> Tuple[List[Issue], Path]:
     """
     Исправляет объективно безопасные дефекты и сохраняет результат в КОПИЮ файла:
+      - corrupted_media: перепаковывает картинки с битой контрольной суммой CRC-32;
       - flipped_image: убирает переворот вверх ногами (flipV), НЕ ломая зеркальные flipH;
       - auto_advance_transition: отключает автотаймер advTm и включает переход по клику.
     Исходный файл никогда не изменяется.
     """
     src = Path(src_path)
-    try:
-        prs = Presentation(src)
-    except Exception as exc:
-        # Пробуем дать точное диагностическое сообщение
-        _open_presentation_safely(src)
+    prs, corrupted_media = _open_presentation_safely(src)
+    unrecoverable = [k for k, v in corrupted_media.items() if v is None]
+    if unrecoverable:
         raise PresentationOpenError(
-            "Невозможно автоматически сохранить исправленную копию: архив .pptx повреждён."
-        ) from exc
+            f"Невозможно автоматически восстановить полностью разрушенный медиафайл "
+            f"«{Path(unrecoverable[0]).name}» внутри архива."
+        )
 
     fixed: List[Issue] = []
+    for partname in sorted(corrupted_media):
+        fixed.append(Issue(
+            1,
+            "corrupted_media",
+            f"Восстановлен медиафайл «{Path(partname).name}» и пересчитана контрольная сумма архива",
+        ))
+
     for slide_no, slide in enumerate(prs.slides, 1):
         _fix_shapes_recursive(slide.shapes, slide_no, fixed)
 
@@ -1035,7 +1176,7 @@ def inspect_presentation(path) -> InspectionResult:
 
     for slide_no, slide in enumerate(prs.slides, 1):
         nodes = list(_iter_slide_nodes(slide.shapes))
-        check_corrupted_media(slide, slide_no, corrupted_media, reported_corrupted, issues)
+        check_corrupted_media(slide, nodes, slide_no, corrupted_media, reported_corrupted, issues)
         check_flipped_images(nodes, slide_no, issues)
         check_bounds(nodes, slide_no, slide_w, slide_h, issues)
         check_overlap(slide, nodes, slide_no, issues)
@@ -1045,14 +1186,14 @@ def inspect_presentation(path) -> InspectionResult:
         check_external_links(slide, slide_no, issues)
 
     # Если битый медиафайл лежал в макете/теме, а не на конкретном слайде
-    for media_path in corrupted_media:
-        norm = "/" + media_path.lstrip("/")
-        if norm not in reported_corrupted:
+    for media_path, rec_bytes in corrupted_media.items():
+        if media_path not in reported_corrupted:
             issues.insert(0, Issue(
                 1,
                 "corrupted_media",
                 f"Встроенный файл оформления «{Path(media_path).name}» повреждён в архиве .pptx",
                 severity="error",
+                fixable=(rec_bytes is not None),
             ))
 
     return InspectionResult(
@@ -1131,7 +1272,7 @@ def format_report(path, issues: Sequence[Issue],
             f"ИТОГО: проблем — {len(issues)} "
             f"(критичных: {n_err}, предупреждений: {n_warn})"
         )
-        fixable = sum(1 for i in issues if i.defect in FIXABLE_DEFECTS)
+        fixable = sum(1 for i in issues if i.is_fixable())
         if fixable:
             lines.append(
                 f"Подсказка: {fixable} из них можно исправить автоматически "
@@ -1188,8 +1329,22 @@ def format_batch_report(folder: Path) -> Tuple[str, int]:
 
 # ------------------------------------------------------------------ самопроверка (--test)
 
+def _find_test_files_dir() -> Path:
+    """Находит папку test_files и при обычном запуске .py, и внутри сборки PyInstaller."""
+    candidates = [
+        Path.cwd() / "test_files",
+        Path(sys.executable).resolve().parent / "test_files",
+        BASE / "test_files",
+    ]
+    for c in candidates:
+        if (c / "expected_defects.json").exists():
+            return c
+    return BASE / "test_files"
+
+
 def run_test() -> int:
-    expected_path = TEST_FILES / "expected_defects.json"
+    test_dir = _find_test_files_dir()
+    expected_path = test_dir / "expected_defects.json"
     if not expected_path.exists():
         print("Не найден test_files/expected_defects.json. "
               "Сначала запустите: python3 generate_test_files.py")
@@ -1198,7 +1353,7 @@ def run_test() -> int:
 
     all_ok = True
     for fname, expected_list in expected.items():
-        path = TEST_FILES / fname
+        path = test_dir / fname
         print(f"\n=== {fname} ===")
         found = check_presentation(path)
 
