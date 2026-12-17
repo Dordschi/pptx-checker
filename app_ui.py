@@ -25,8 +25,6 @@ from typing import Optional
 
 from check_presentation import (
     DEFECT_TITLES,
-    FIXABLE_DEFECTS,
-    IMPLEMENTED,
     InspectionResult,
     PresentationOpenError,
     fix_presentation,
@@ -54,8 +52,8 @@ class CheckerApp:
     def __init__(self, root: tk.Tk, initial_path: Optional[str] = None) -> None:
         self.root = root
         self.root.title("Проверка презентации .pptx перед уроком")
-        self.root.geometry("880x620")
-        self.root.minsize(720, 480)
+        self.root.geometry("980x660")
+        self.root.minsize(820, 500)
         self.root.configure(bg="#f4f6f9")
 
         self.font_ui = _ui_font_family()
@@ -94,7 +92,7 @@ class CheckerApp:
         except Exception:
             pass
 
-        style.configure("TButton", font=(self.font_ui, 10), padding=(10, 6))
+        style.configure("TButton", font=(self.font_ui, 10), padding=(8, 6))
         style.configure(
             "Primary.TButton",
             font=(self.font_ui, 10, "bold"),
