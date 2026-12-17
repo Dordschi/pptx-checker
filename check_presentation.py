@@ -103,7 +103,7 @@ STANDARD_FONTS = {
     "segoe ui", "segoe ui light", "segoe ui semibold", "segoe print",
     "candara", "corbel", "constantia",
     "comic sans ms", "impact", "franklin gothic medium",
-    "palatino linotype", "book antiqua", "garamond", "century gothic", " century",
+    "palatino linotype", "book antiqua", "garamond", "century gothic", "century",
     "microsoft sans serif", "ms sans serif", "ms serif",
     "symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings",
     # Свободные метрические аналоги (LibreOffice / российские школьные ОС)
